@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote
 from bs4 import BeautifulSoup
 from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from app.database import init_db
@@ -61,6 +62,19 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title=APP_NAME, version="8.2.0", lifespan=lifespan)
+# CORS for the Congressional Status Steps learning app, which reads the
+# public floor feed. This only adds Access-Control headers for the two
+# listed origins; it does not change any response body or the HTML page's
+# own headers, and it does not bypass /debug/* token gating.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "https://congressional-status-steps.vercel.app",
+        "http://localhost:3000",
+    ],
+    allow_methods=["GET"],
+    allow_headers=["*"],
+)
 init_db()
 BASE_DIR = Path(__file__).resolve().parent.parent
 app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
@@ -5641,6 +5655,135 @@ def alerts_unsubscribe(token: str = Query("")):
 def debug_alerts(request: Request, token: str = Query("")):
     require_admin_token(request, token)
     return alerts_debug_summary()
+
+
+# ---------------------------------------------------------------------------
+# Public floor feed for the Congressional Status Steps learning app.
+# GET /api/v1/floor-feed — no auth; every field comes from public sources
+# already rendered on the dashboard. No new scrapers: orders come from
+# _calendar_orders_context(), recent votes from dems_floor, session state
+# from the forward-schedule context.
+# ---------------------------------------------------------------------------
+
+_ACTION_TYPE_BY_STATUS_CODE = {
+    "CLOTURE_INVOKED": "cloture-invoked",
+    "CLOTURE_FILED": "cloture-vote",
+    "CLOTURE_REJECTED": "cloture-vote",
+    "MOTION_TO_PROCEED": "motion-to-proceed",
+    "PASSED_SENATE": "passage",
+    "PASSED_HOUSE": "passage",
+    "SUBSTITUTE_AMENDMENT": "amendment",
+    "AMENDMENT_PENDING": "amendment",
+    "AMENDMENT_TREE_FILLED": "amendment",
+}
+
+
+def _classify_floor_action_type(action: str, text: str) -> str:
+    """Map a floor order to the feed's action_type enum.
+
+    The Calendar of Business parser already normalizes the action label,
+    so it is checked first ("cloture vote" must win over a "motion to
+    proceed" mentioned in the same order text). The procedure engine's
+    status code is the second signal, then a small regex over the order
+    text. Anything unmatched is "other" — never guessed into a procedure.
+    """
+    low_action = (action or "").lower()
+    if "motion to proceed" in low_action:
+        return "motion-to-proceed"
+    if "cloture" in low_action:
+        return "cloture-vote"
+    interpretation = classify_event_text(f"{action or ''} {text or ''}".strip())
+    code = (interpretation or {}).get("status_code") or ""
+    if code in _ACTION_TYPE_BY_STATUS_CODE:
+        return _ACTION_TYPE_BY_STATUS_CODE[code]
+    low_text = (text or "").lower()
+    if re.search(r"invoked cloture|cloture.*invoked", low_text):
+        return "cloture-invoked"
+    if "cloture" in low_text:
+        return "cloture-vote"
+    if "motion to proceed" in low_text:
+        return "motion-to-proceed"
+    if "final passage" in low_text or "passage of" in low_text:
+        return "passage"
+    if "confirmation" in low_text:
+        return "confirmation"
+    if "amendment" in low_text:
+        return "amendment"
+    if "unanimous consent" in low_text:
+        return "uc-agreement"
+    return "other"
+
+
+def _floor_order_entry(order: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize one Calendar of Business order for the feed."""
+    when = order.get("when") or ""
+    action = order.get("action") or "order"
+    parsed_date = parse_date(when)
+    parsed_time = parse_time(when)
+    return {
+        "measure": order.get("measure") or "",
+        "action_type": _classify_floor_action_type(action, order.get("text") or ""),
+        "action_label": action,
+        "order_no": str(order.get("order_no") or ""),
+        "when": when or "Date TBD",
+        "date_iso": parsed_date.isoformat() if parsed_date else None,
+        "time_label": fmt_time(parsed_time),
+        # A TBD order has no operative date and must never render as timed.
+        "status": "scheduled" if parsed_date else "tbd",
+    }
+
+
+def _floor_in_session(forward_context: Dict[str, Any]) -> bool:
+    """True when the Senate convenes today, from the forward schedule."""
+    schedule_context = (forward_context or {}).get("schedule_context") or {}
+    if (schedule_context.get("senate_recess") or {}).get("in_recess"):
+        return False
+    today_iso = et_today().isoformat()
+    next_convening = schedule_context.get("next_convening") or {}
+    vote_block = schedule_context.get("vote_block") or {}
+    if next_convening.get("date") == today_iso:
+        return True
+    if vote_block.get("date") == today_iso:
+        return True
+    return schedule_context.get("floorStateAfter") == "expected_today"
+
+
+@app.get("/api/v1/floor-feed")
+def floor_feed_endpoint(response: Response):
+    now = et_now()
+    forward_context = build_forward_schedule_context()
+    calendar_orders = _calendar_orders_context()
+    orders = calendar_orders.get("orders") or []
+    next_vote = calendar_orders.get("next_vote")
+    recent_votes = [
+        {
+            "measure": v.get("measure") or "",
+            "title": v.get("title") or "",
+            "action": v.get("action") or "",
+            "result": v.get("result") or "",
+            "tally": v.get("tally") or "",
+            "date": v.get("vote_date") or "",
+        }
+        for v in _recent_floor_votes()
+    ]
+    response.headers["Cache-Control"] = "public, max-age=300"
+    return {
+        "generated_at": now.isoformat(timespec="seconds"),
+        "in_session": _floor_in_session(forward_context),
+        "session_date": now.date().isoformat(),
+        "floor_orders": [_floor_order_entry(o) for o in orders],
+        "next_vote": (
+            {
+                "measure": next_vote.get("measure") or "",
+                "summary": next_vote.get("summary") or "",
+                "event_date": next_vote.get("event_date") or "",
+                "time_label": next_vote.get("time_label") or "",
+            }
+            if next_vote
+            else None
+        ),
+        "recent_votes": recent_votes,
+    }
 
 
 @app.get("/events")
