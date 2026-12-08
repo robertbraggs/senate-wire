@@ -1,7 +1,7 @@
 from contextlib import asynccontextmanager
 import copy
 from dataclasses import dataclass, asdict
-from datetime import datetime, date, time, timedelta
+from datetime import datetime, date, time, timedelta, timezone
 from typing import Optional, List, Dict, Tuple, Any
 import re
 import hashlib
@@ -16,6 +16,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from app.database import init_db
+from app.day_plan import parse_day_plan
 from app.refresher import SourceRefreshManager
 from app.source_cache import get_source_snapshot, get_source_text, source_status_summary
 from app.security import sanitize_error_message, sanitize_url
@@ -3225,6 +3226,20 @@ def build_next_expected_floor_action(items: List[JoltItem]) -> Optional[JoltItem
     return sorted(candidates, key=lambda x: x.signal_score, reverse=True)[0]
 
 
+def _et_label_from_utc_iso(iso: str) -> str:
+    """'2:35 PM' style ET label for a UTC ISO timestamp from a source snapshot."""
+    if not iso:
+        return ""
+    try:
+        dt = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    et = dt.astimezone(_ET) if _ET else dt
+    return et.strftime("%I:%M %p").lstrip("0")
+
+
 def build_forward_schedule_context() -> Dict[str, Any]:
     global LAST_FORWARD_SCHEDULE_DEBUG
     payload = fetch_forward_schedule_sources()
@@ -3288,6 +3303,56 @@ def build_forward_schedule_context() -> Dict[str, Any]:
     schedule_context["vote_block_time_before_canonicalization"] = before_canonicalization
     schedule_context["vote_block_time_after_canonicalization"] = canonical_time
     schedule_context["vote_block_time_renderer_used"] = "canonical_vote_block_time"
+    # Today's timed day plan from the Radio-TV Gallery homepage (primary)
+    # or the Daily Press schedule page (fallback). These pages state the
+    # day's timed votes and events directly; the generic forward-schedule
+    # parser keys on wrap-up phrasing ("will next convene at ...") and
+    # misses them, which is why the board showed only TBD orders.
+    daily_press_text = next(
+        (x.get("text", "") for x in ordered_texts if x.get("key") == "daily_press"), "")
+    day_plan = parse_day_plan(radio_text, daily_press_text, et_today())
+    if day_plan:
+        snapshot = get_source_snapshot(day_plan["source"]) or {}
+        day_plan["fetched_at"] = snapshot.get("fetched_at")
+        day_plan["fetched_at_label"] = _et_label_from_utc_iso(snapshot.get("fetched_at") or "")
+        day_plan["stale"] = bool(snapshot.get("stale")) or snapshot.get("status") != "ok"
+        schedule_context["day_plan"] = day_plan
+        if day_plan.get("votes") and not schedule_context.get("vote_block"):
+            lead = day_plan["votes"][0]
+            schedule_context["vote_block"] = {
+                "date": day_plan["date"],
+                "date_label": day_plan["date_label"],
+                "time": lead["time_label"],
+                "time_label": lead["time_label"],
+                "raw_time_text": lead["time_label"],
+                "roll_call_votes_expected": len(day_plan["votes"]),
+                "measure": lead.get("measure"),
+                "action": lead.get("action"),
+                "source": day_plan["source_label"],
+            }
+            schedule_context["floorStatus"] = "expected_today"
+            schedule_context["vote_block_time_label"] = lead["time_label"]
+            schedule_context["vote_block_display_time"] = lead["time_label"]
+            schedule_context["canonical_vote_block_time"] = lead["time_label"]
+            schedule_context["vote_block_time_source"] = "day_plan"
+            schedule_context["vote_block_extraction_method"] = "day_plan"
+        if day_plan.get("votes") and not schedule_context.get("expected_votes"):
+            schedule_context["expected_votes"] = [v["action"] for v in day_plan["votes"]]
+            schedule_context["expected_votes_final"] = schedule_context["expected_votes"]
+            schedule_context["expected_vote_count"] = len(day_plan["votes"])
+            schedule_context["parsed_expected_vote_count"] = len(day_plan["votes"])
+            schedule_context["expected_votes_source"] = "day_plan"
+            schedule_context["expected_vote_parser_used"] = "day_plan"
+        if day_plan.get("convene_time") and not (schedule_context.get("next_convening") or {}).get("time_label"):
+            schedule_context["next_convening"] = {
+                "date": day_plan["date"],
+                "date_label": day_plan["date_label"],
+                "time": day_plan["convene_time"],
+                "time_label": day_plan["convene_time"],
+                "sort_datetime": sort_dt(et_today(), parse_time(day_plan["convene_time"])),
+            }
+            schedule_context["next_convening_date"] = day_plan["date"]
+            schedule_context["next_convening_time_label"] = day_plan["convene_time"]
     # Authoritative day's orders from the Senate Calendar of Business.
     # UC agreements carry true dates: a vote ordered for November 9 is
     # recorded with that date and never manufactured as "today".
@@ -3319,6 +3384,7 @@ def build_forward_schedule_context() -> Dict[str, Any]:
         "parsed_pro_formas": schedule_context.get("pro_formas", []),
         "parsed_next_convening": schedule_context.get("next_convening"),
         "parsed_vote_block": schedule_context.get("vote_block"),
+        "day_plan": schedule_context.get("day_plan"),
         "raw_vote_block_time": schedule_context.get("raw_vote_block_time", ""),
         "normalized_vote_block_time": schedule_context.get("normalized_vote_block_time", ""),
         "vote_block_display_time": schedule_context.get("vote_block_display_time", ""),
@@ -5018,9 +5084,92 @@ def _calendar_orders_context() -> Dict[str, Any]:
         return {}
 
 
+def build_day_plan_event_items(day_plan: Dict[str, Any], now: datetime) -> List[JoltItem]:
+    """JoltItems for the day plan's news events / stakeouts.
+
+    The EBB parser needs colon-delimited structured fields, which the live
+    EBB board no longer emits, so today's press conferences and stakeouts
+    never surfaced as Events. The day plan carries them with time, kind,
+    title, and location already parsed -- build the cards directly from it.
+    """
+    if not day_plan or not day_plan.get("news_events"):
+        return []
+    items = []
+    today = now.date()
+    for ev in day_plan["news_events"]:
+        title = ev.get("title") or ev.get("kind") or "Gallery event"
+        kind = (ev.get("kind") or "").lower()
+        location = ev.get("location") or "Location not parsed"
+        if "stakeout" in kind:
+            urgency = "move now"
+            movement = "Move early; stakeouts are access windows, not just events."
+            action_line = f"Stage at {location} before the posted event time." if location != "Location not parsed" else "Confirm location on the Radio-TV Gallery page before staging."
+        elif "press conference" in kind:
+            urgency = "watch"
+            movement = "Arrive early for camera position and speaker arrival."
+            action_line = f"Stage at {location} before the posted event time." if location != "Location not parsed" else "Confirm location on the Radio-TV Gallery page before staging."
+        else:
+            urgency = "watch"
+            movement = "Use event time and location to stage before arrivals/exits."
+            action_line = "Use the posted time and location to plan coverage."
+        item = JoltItem(
+            source="Radio-TV Gallery",
+            raw=shorten(clean(f"{ev.get('time_label', '')} {ev.get('kind', '')} {title} {location}"), 700),
+            date_label=fmt_date(today),
+            time_label=ev.get("time_label"),
+            sort_datetime=ev.get("sort_datetime"),
+            category="Events",
+            title=title,
+            urgency=urgency,
+            status="confirmed",
+            confidence="high",
+            quality="day plan: timed event with location",
+            location=location,
+            coverage_location=location if location != "Location not parsed" else None,
+            building=infer_building(location),
+            measure=None,
+            takeaway=title,
+            where_to_be=location if location != "Location not parsed" else "Check the Radio-TV Gallery page for the location.",
+            movement_cue=movement,
+            who_to_watch="Event host, committee members, witnesses, leadership, or announced Senators.",
+            coverage_note="Timed event from the Senate Radio-TV Gallery day plan.",
+            staff_note="Useful for anticipating press presence, member movement, and committee/event traffic.",
+            gallery_note="Confirm room, camera setup, credential access, and pool needs.",
+            senators_detected=detect_senators(title),
+            coverage_target=None,
+            press_availability="Medium",
+            best_window="scheduled event location",
+            event_type=ev.get("kind"),
+            committee=None,
+            url=day_plan.get("source_url") or RADIO_TV_URL,
+            topic=extract_topic(title),
+        )
+        item.action_line = action_line
+        item.section_target = "media_event"
+        item.source_name = "Radio-TV Gallery"
+        item.source_url = day_plan.get("source_url") or RADIO_TV_URL
+        item.parser_used = "day_plan"
+        items.append(apply_past_status(item))
+    return dedupe_items(items)[:20]
+
+
 def render_floor_watch(signals: List[JoltItem], schedule_context: Dict[str, Any], now: datetime) -> str:
     floor_signals = [s for s in signals if s.signal_type != "committee_hearing_window"]
     floor_signals = sorted(floor_signals, key=lambda s: s.signal_score, reverse=True)[:3]
+    # Today's timed votes from the day plan (Radio-TV Gallery / Daily Press),
+    # rendered first; the pending TBD orders from the Calendar of Business
+    # stay below them.
+    day_plan = (schedule_context or {}).get("day_plan") or {}
+    today_votes = day_plan.get("votes") or []
+    today_html = ""
+    for v in today_votes:
+        title = v.get("action") or v.get("measure") or "Scheduled vote"
+        today_html += (
+            f"<div class='board-row floor-row'><span class='signal-dot'>🔵</span>"
+            f"<div><strong>{html.escape(title[:140])}</strong>"
+            f"<span>Today</span></div>"
+            f"<em>{html.escape(v.get('time_label') or 'TBD')}</em></div>"
+        )
     # Day's orders from the Senate Calendar of Business (authoritative UC agreements)
     orders_html = ""
     calendar = (schedule_context or {}).get("calendar_orders") or {}
@@ -5041,7 +5190,7 @@ def render_floor_watch(signals: List[JoltItem], schedule_context: Dict[str, Any]
             continue  # already shown as next vote
         when = order.get("when") or "Date TBD"
         orders_html += f"<div class='board-row floor-row'><span class='signal-dot'>⚪</span><div><strong>{html.escape(order['measure'])} — {html.escape(order['action'])}</strong><span>{html.escape(when)}</span></div><em>Order No. {html.escape(order['order_no'])}</em></div>"
-    if not floor_signals and not orders_html:
+    if not floor_signals and not orders_html and not today_html:
         return "<section class='section compact-section' data-refresh-key='floor-watch'><h2>SENATE FLOOR</h2><p class='empty compact-empty'>No announced vote window</p></section>"
 
     rows = []
@@ -5061,8 +5210,19 @@ def render_floor_watch(signals: List[JoltItem], schedule_context: Dict[str, Any]
         """)
         if len(rows) == 3:
             break
-    status = "No announced vote window" if not (schedule_context or {}).get("vote_block") else "Vote timing posted" if canonical_vote_block_time(schedule_context) else "No announced vote window"
-    return f"<section class='section compact-section' data-refresh-key='floor-watch'><h2>SENATE FLOOR</h2>{orders_html}{''.join(rows) or ('<p class=\'empty compact-empty\'>No announced vote window</p>' if not orders_html else '')}<div class='board-status'><b>Status:</b> {html.escape(status)}</div></section>"
+    if today_votes:
+        status = "Vote timing posted"
+        if day_plan.get("source_label"):
+            status += f" · {day_plan['source_label']}"
+        if day_plan.get("fetched_at_label"):
+            status += f" · updated {day_plan['fetched_at_label']}"
+        if day_plan.get("stale"):
+            status += " — showing last available schedule"
+    elif (schedule_context or {}).get("vote_block"):
+        status = "Vote timing posted" if canonical_vote_block_time(schedule_context) else "No announced vote window"
+    else:
+        status = "No announced vote window"
+    return f"<section class='section compact-section' data-refresh-key='floor-watch'><h2>SENATE FLOOR</h2>{today_html}{orders_html}{''.join(rows) or ('<p class=\'empty compact-empty\'>No announced vote window</p>' if not orders_html and not today_html else '')}<div class='board-status'><b>Status:</b> {html.escape(status)}</div></section>"
 
 
 def _committee_time(item: JoltItem) -> Optional[datetime]:
@@ -5150,6 +5310,20 @@ def dashboard(
         schedule_context = apply_schedule_window_lifecycle(schedule_context, now) if schedule_context else {}
         if forward_context:
             forward_context["schedule_context"] = schedule_context
+        # Day-plan news events / stakeouts (Radio-TV Gallery). The EBB
+        # parser needs colon-delimited structured fields, which the live
+        # EBB board no longer emits, so these never surfaced. Placed here
+        # because schedule_context is only assigned above.
+        day_plan_events = build_day_plan_event_items(schedule_context.get("day_plan") or {}, now)
+        if day_plan_events:
+            existing_events = {
+                (clean(x.time_label or "") + "|" + clean(x.title or "").lower())
+                for x in groups.get("Events", [])
+            }
+            groups.setdefault("Events", []).extend(
+                item for item in day_plan_events
+                if (clean(item.time_label or "") + "|" + clean(item.title or "").lower()) not in existing_events
+            )
         expected_votes = schedule_context.get("expected_votes", []) if schedule_context else []
         current_coverage_signals = build_coverage_signal_items(groups, schedule_context, now)
         signal_reasons = [item.title for item in current_coverage_signals]
