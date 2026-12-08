@@ -16,7 +16,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from app.database import init_db
-from app.day_plan import parse_day_plan
+from app.day_plan import measure_from_action, parse_day_plan, vote_procedure
 from app.refresher import SourceRefreshManager
 from app.source_cache import get_source_snapshot, get_source_text, source_status_summary
 from app.security import sanitize_error_message, sanitize_url
@@ -4236,6 +4236,17 @@ def homepage_operational_status(schedule_context: Dict[str, Any], coverage_signa
             except ValueError:
                 completed_pro_forma_today = window.get("date") == now.date().isoformat()
 
+    # Today's day plan (Radio-TV Gallery / Daily Press) is the sharpest
+    # picture of now: it names the recess window, the next vote, and the
+    # last vote done, so the NOW card reads from it instead of the generic
+    # "No active floor coverage / Timing: TBD" expected-today copy.
+    day_plan = context.get("day_plan") or {}
+    if day_plan:
+        effective_now = now if now is not None else et_now()
+        day_plan_copy = _day_plan_now_copy(day_plan, effective_now, _recent_floor_votes())
+        if day_plan_copy:
+            return day_plan_copy
+
     if expected_today and (vote_block or expected_votes):
         vote_time = canonical_vote_block_time(context) or (vote_block or {}).get("time_label") or "Timing pending"
         return {
@@ -4820,8 +4831,39 @@ def build_coverage_signal_items(groups: Dict[str, List[JoltItem]], schedule_cont
         signal.sort_datetime = vote_block.get("sort_datetime") or vote_block.get("starts_at")
         signals.append(signal)
 
+    # Today's timed votes are already rendered first from the day plan.
+    # An old-parser expected vote for the same measure + procedure + time
+    # would render the same vote twice ("Motion to invoke cloture on X"
+    # vs "Cloture on X"), so suppress the duplicate signal. An expected
+    # vote signal carries the vote-block (lead vote) time, so the time
+    # compared here is that block time against the day-plan vote's time,
+    # both parsed to clock time so "11:30 a.m." and "11:30 AM" match.
+    day_plan = schedule_context.get("day_plan") or {}
+    day_plan_vote_keys = set()
+    for planned in day_plan.get("votes") or []:
+        planned_time = parse_time(planned.get("time_label") or "")
+        day_plan_vote_keys.add((
+            vote_procedure(planned.get("action") or ""),
+            (planned.get("measure") or measure_from_action(planned.get("action") or "") or "").lower(),
+            (planned_time.hour, planned_time.minute) if planned_time else None,
+        ))
+    vote_block_time = parse_time(
+        canonical_vote_block_time(schedule_context)
+        or (schedule_context.get("vote_block") or {}).get("time_label")
+        or ""
+    )
+    vote_block_clock = (vote_block_time.hour, vote_block_time.minute) if vote_block_time else None
+
     expected_votes = schedule_context.get("expected_votes") or []
     for vote in expected_votes:
+        if day_plan_vote_keys and vote_block_clock is not None:
+            key = (
+                vote_procedure(vote),
+                (measure_from_action(vote) or "").lower(),
+                vote_block_clock,
+            )
+            if key[0] and key[1] and key in day_plan_vote_keys:
+                continue
         signal_type, priority, action = _expected_vote_signal_type(vote)
         vote_text = clean(vote).rstrip(".")
         title = f"Cloture — {vote_text}." if priority == "high" else f"Adoption — {vote_text}." if signal_type == "adoption_vote_window" else f"Vote — {vote_text}."
@@ -4986,7 +5028,17 @@ def render_now_board(status: Dict[str, str]) -> str:
         display_status = raw_status
 
     rows = [f"<div class='now-status'>{html.escape(display_status)}</div>"]
-    if state in {"ACTIVE_SESSION", "ACTIVE_FLOOR_COVERAGE_WINDOW"}:
+    if state == "DAY_PLAN":
+        # Headline is what is happening now (recess / next vote / all done);
+        # the next and last votes come from the same day plan.
+        next_line = status.get("next") or ""
+        last_line = status.get("last") or ""
+        if next_line:
+            rows.append(f"<div><b>Next:</b> {html.escape(next_line)}</div>")
+        if last_line:
+            rows.append(f"<div><b>Last:</b> {html.escape(last_line)}</div>")
+        rows.append(f"<div><b>Watch:</b> {html.escape(status.get('watch') or 'Roll call timing · Leadership traffic · Vote sequencing')}</div>")
+    elif state in {"ACTIVE_SESSION", "ACTIVE_FLOOR_COVERAGE_WINDOW"}:
         rows.append("<div><b>Be:</b> Senate floor / chamber</div>")
         rows.append("<div><b>Watch:</b> Roll call timing · Leadership traffic · Vote sequencing</div>")
     elif display_status == "No active floor coverage":
@@ -5153,22 +5205,199 @@ def build_day_plan_event_items(day_plan: Dict[str, Any], now: datetime) -> List[
     return dedupe_items(items)[:20]
 
 
-def render_floor_watch(signals: List[JoltItem], schedule_context: Dict[str, Any], now: datetime) -> str:
+def _day_plan_vote_datetime(vote: Dict[str, Any], now: datetime) -> Optional[datetime]:
+    """Clock time of a day-plan vote as a naive ET datetime, or None."""
+    raw = (vote or {}).get("sort_datetime") or ""
+    try:
+        parsed = datetime.fromisoformat(raw)
+        return parsed.replace(tzinfo=None)
+    except ValueError:
+        pass
+    clock = parse_time((vote or {}).get("time_label") or "")
+    if clock:
+        return datetime.combine(now.date(), clock)
+    return None
+
+
+def _recent_vote_matches_measure(recent: Dict[str, Any], measure: str) -> bool:
+    """Does a wrap-up result name the same measure as a day-plan vote?"""
+    measure = (measure or "").strip()
+    if not measure:
+        return False
+    if "." in measure:
+        # Bill / resolution: "S.J.Res.221" (the wrap-up stores it spaceless).
+        return (recent.get("measure") or "").replace(" ", "").lower() == measure.replace(" ", "").lower()
+    # Nomination: the wrap-up title names the nominee ("Pemberton — ...").
+    surname = measure.replace(" nomination", "").strip().split()[-1]
+    return surname.lower() in (recent.get("title") or "").lower()
+
+
+def _format_vote_outcome(procedure: str, result: str, tally: str) -> str:
+    """Short result label from a wrap-up entry, e.g. 'Cloture invoked 56-44'."""
+    result = (result or "").strip().lower()
+    tally = (tally or "").strip()
+    labels = {
+        ("cloture", "invoked"): "Cloture invoked",
+        ("confirmation", "confirmed"): "Confirmed",
+        ("passage", "passed"): "Passed",
+        ("adoption", "adopted"): "Adopted",
+        ("motion to proceed", "agreed to"): "Agreed to",
+    }
+    label = labels.get((procedure, result)) or (result.capitalize() if result else "Decided")
+    return f"{label} {tally}".strip() if tally else label
+
+
+def _recent_vote_outcome(vote: Dict[str, Any], recent_votes: List[Dict[str, Any]], today_iso: str) -> str:
+    """Result text for a day-plan vote from today's Dem wrap-up, or ''.
+
+    Matched on measure + procedure and today's wrap-up date only. Never
+    invents a result: no match means no outcome is shown.
+    """
+    procedure = vote_procedure(vote.get("action") or "")
+    measure = (vote.get("measure") or "").strip()
+    if not procedure or not measure:
+        return ""
+    for recent in recent_votes or []:
+        if (recent.get("vote_date") or "") != today_iso:
+            continue
+        if vote_procedure(recent.get("action") or "") != procedure:
+            continue
+        if not _recent_vote_matches_measure(recent, measure):
+            continue
+        return _format_vote_outcome(procedure, recent.get("result") or "", recent.get("tally") or "")
+    return ""
+
+
+def _day_plan_vote_status(vote: Dict[str, Any], now: datetime, recent_votes: List[Dict[str, Any]]) -> Tuple[bool, str]:
+    """(is_done, status_text) for one day-plan vote at `now` (ET)."""
+    when = _day_plan_vote_datetime(vote, now)
+    if when is None:
+        return False, "Time TBD"
+    if when > now:
+        return False, f"Upcoming {fmt_time(when)}"
+    outcome = _recent_vote_outcome(vote, recent_votes, now.date().isoformat())
+    if outcome:
+        return True, f"✓ {outcome}"
+    return True, f"✓ Done {fmt_time(when)}"
+
+
+def _day_plan_short(vote: Dict[str, Any]) -> str:
+    """Short 'measure — Procedure' label for a day-plan vote."""
+    measure = (vote.get("measure") or "").strip()
+    procedure = vote_procedure(vote.get("action") or "")
+    if measure and procedure:
+        return f"{measure} — {procedure.capitalize()}"
+    return (vote.get("action") or "Scheduled vote").rstrip(".")
+
+
+def _day_plan_now_copy(day_plan: Dict[str, Any], now: datetime, recent_votes: List[Dict[str, Any]]) -> Optional[Dict[str, str]]:
+    """NOW-card copy derived from today's day plan, or None.
+
+    Headline says what is happening now (recess / next vote / convening /
+    all done); the detail lines name the next vote and the last vote done.
+    """
+    votes = (day_plan or {}).get("votes") or []
+    if not votes or (day_plan or {}).get("date") != now.date().isoformat():
+        return None
+    timed = []
+    for vote in votes:
+        when = _day_plan_vote_datetime(vote, now)
+        if when is not None:
+            timed.append((when, vote))
+    if not timed:
+        return None
+    timed.sort(key=lambda pair: pair[0])
+    done = [(when, vote) for when, vote in timed if when <= now]
+    upcoming = [(when, vote) for when, vote in timed if when > now]
+    next_vote = upcoming[0] if upcoming else None
+    last_done = done[-1] if done else None
+
+    def last_line() -> str:
+        if not last_done:
+            return ""
+        when, vote = last_done
+        outcome = _recent_vote_outcome(vote, recent_votes, now.date().isoformat())
+        if outcome:
+            return f"{outcome} ({fmt_time(when)})"
+        return f"{fmt_time(when)} — {_day_plan_short(vote)}"
+
+    def next_line() -> str:
+        if not next_vote:
+            return ""
+        when, vote = next_vote
+        return f"{fmt_time(when)} — {_day_plan_short(vote)}"
+
+    base = {
+        "state": "DAY_PLAN",
+        "floorStatus": "expected_today",
+        "location": "Senate chamber",
+        "timing": next_line() or last_line(),
+        "watch": "Roll call timing · Leadership traffic · Vote sequencing",
+        "why": "Senate Radio-TV Gallery day plan.",
+        "guidance": "",
+    }
+    # Recess window, e.g. "12:00 p.m.–2:15 p.m.".
+    recess = (day_plan.get("recess") or "")
+    recess_start = recess_end = None
+    if recess:
+        parts = re.split(r"[–—-]", recess)
+        if len(parts) == 2:
+            recess_start = parse_time(parts[0])
+            recess_end = parse_time(parts[1])
+    if recess_start and recess_end:
+        start_dt = datetime.combine(now.date(), recess_start)
+        end_dt = datetime.combine(now.date(), recess_end)
+        if start_dt <= now < end_dt:
+            return {**base,
+                    "status": f"In recess until {fmt_time(recess_end)}",
+                    "next": next_line(), "last": last_line()}
+    convene = parse_time(day_plan.get("convene_time") or "")
+    if convene and now < datetime.combine(now.date(), convene):
+        return {**base,
+                "status": f"Senate convenes {fmt_time(convene)}",
+                "next": next_line(), "last": ""}
+    if next_vote:
+        when, vote = next_vote
+        return {**base,
+                "status": f"Next vote {fmt_time(when)} — {_day_plan_short(vote)}",
+                "next": "", "last": last_line()}
+    return {**base,
+            "status": "All scheduled votes done",
+            "next": "", "last": last_line(),
+            "watch": "Next convening"}
+
+
+def render_floor_watch(signals: List[JoltItem], schedule_context: Dict[str, Any], now: datetime, recent_votes: Optional[List[Dict[str, Any]]] = None) -> str:
+    if not isinstance(now, datetime):
+        now = datetime.combine(now, datetime.min.time())
     floor_signals = [s for s in signals if s.signal_type != "committee_hearing_window"]
     floor_signals = sorted(floor_signals, key=lambda s: s.signal_score, reverse=True)[:3]
-    # Today's timed votes from the day plan (Radio-TV Gallery / Daily Press),
-    # rendered first; the pending TBD orders from the Calendar of Business
-    # stay below them.
+    # Today's timed votes from the day plan (Radio-TV Gallery / Daily
+    # Press), in their own labeled timeline at the top of SENATE FLOOR --
+    # time, measure + procedure, and a time-aware status per vote -- with
+    # the pending TBD orders from the Calendar of Business below them.
     day_plan = (schedule_context or {}).get("day_plan") or {}
     today_votes = day_plan.get("votes") or []
     today_html = ""
-    for v in today_votes:
-        title = v.get("action") or v.get("measure") or "Scheduled vote"
-        today_html += (
-            f"<div class='board-row floor-row'><span class='signal-dot'>🔵</span>"
-            f"<div><strong>{html.escape(title[:140])}</strong>"
-            f"<span>Today</span></div>"
-            f"<em>{html.escape(v.get('time_label') or 'TBD')}</em></div>"
+    if today_votes:
+        if recent_votes is None:
+            recent_votes = _recent_floor_votes()
+        rows = []
+        for v in today_votes:
+            title = v.get("action") or v.get("measure") or "Scheduled vote"
+            done, status_text = _day_plan_vote_status(v, now, recent_votes)
+            dot = "✅" if done else "🔵"
+            cls = "vote-done" if done else "vote-upcoming"
+            rows.append(
+                f"<div class='board-row floor-row vote-row {cls}'><span class='signal-dot'>{dot}</span>"
+                f"<div><strong>{html.escape(title[:140])}</strong>"
+                f"<span>Today</span></div>"
+                f"<em>{html.escape(status_text)}</em></div>"
+            )
+        today_html = (
+            "<div class='today-votes' data-refresh-key='today-votes'>"
+            "<h3>TODAY'S VOTES</h3>"
+            f"{''.join(rows)}</div>"
         )
     # Day's orders from the Senate Calendar of Business (authoritative UC agreements)
     orders_html = ""
@@ -5628,6 +5857,12 @@ def dashboard(
                 .room-row {{ grid-template-columns: 58px 1fr 74px; }}
                 .room-row time {{ color: var(--color-deep-senate-navy); font-weight: 900; font-variant-numeric: tabular-nums; }}
                 .board-status, .collapsed-footer {{ padding-top: 8px; color: var(--color-text-muted); font-size: 13px; font-weight: 700; }}
+                .today-votes {{ margin-bottom: 10px; padding: 10px 14px 4px; background: var(--color-light-background); border: 1px solid var(--color-border-gray); border-left: 4px solid #1D5D9B; border-radius: 12px; }}
+                .today-votes h3 {{ margin: 0 0 4px; font-size: 13px; letter-spacing: .08em; color: var(--color-primary-navy); }}
+                .today-votes .board-row {{ border-bottom: 1px solid var(--color-border-gray); }}
+                .today-votes .board-row:last-child {{ border-bottom: none; }}
+                .vote-row em {{ color: var(--color-primary-navy); font-weight: 700; }}
+                .vote-done strong {{ color: var(--color-text-muted); }}
                 .compact-empty {{ padding: 9px 10px; margin: 0; }}
                 .section {{ margin-top: 18px; }}
                 .card, .stat, .outlook, .links, .ticker, .empty {{ overflow-wrap: anywhere; }}

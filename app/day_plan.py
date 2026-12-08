@@ -129,11 +129,53 @@ def _measure_from_action(action: str) -> Tuple[Optional[str], Optional[str]]:
     return None, calendar_no
 
 
+def measure_from_action(action: str) -> Optional[str]:
+    """Measure named by a vote action (nomination surname or bill/resolution).
+
+    Public wrapper for dedupe matching: "Motion to invoke cloture on the
+    Pemberton nomination" and "Cloture on the Pemberton nomination" both
+    name "Pemberton nomination".
+    """
+    measure, _ = _measure_from_action(action)
+    return measure
+
+
+def vote_procedure(action: str) -> str:
+    """Procedure named by a vote action string.
+
+    "Motion to invoke cloture on X" and "Cloture on X" are both cloture;
+    "Confirmation of the X nomination" is confirmation.
+    """
+    text = _clean(action or "").lower()
+    if "cloture" in text:
+        return "cloture"
+    if "confirmation" in text:
+        return "confirmation"
+    if "motion to proceed" in text:
+        return "motion to proceed"
+    if "passage" in text:
+        return "passage"
+    if "adoption" in text:
+        return "adoption"
+    return ""
+
+
 def _dedupe_votes(votes: List[Dict]) -> List[Dict]:
     seen = set()
     unique = []
     for v in votes:
-        key = (v.get("time_label"), (v.get("action") or "").lower())
+        # Same vote, different wording: the Radio-TV page states the
+        # 11:30 a.m. cloture twice -- once as a ripening motion
+        # ("Motion to invoke cloture on the Pemberton nomination") and
+        # once in the scheduled roll-call list ("Cloture on the
+        # Pemberton nomination"). Key on time + procedure + measure so
+        # the vote appears once; keep the first (fuller) wording.
+        procedure = vote_procedure(v.get("action") or "")
+        measure = (v.get("measure") or "").lower()
+        if procedure and measure:
+            key = (v.get("time_label"), procedure, measure)
+        else:
+            key = (v.get("time_label"), (v.get("action") or "").lower())
         if key in seen:
             continue
         seen.add(key)
